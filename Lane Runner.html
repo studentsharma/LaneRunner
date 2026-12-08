@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Lane Runner</title>
+<meta name="claude:search" content="Lane Runner is a tiny endless runner browser game in the style of Subway Surfers. You dodge trains and barriers across three lanes, jump, and collect coins while the speed ramps up. It uses a pseudo-3D perspective road drawn on a canvas and works with keyboard or touch swipes.">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+
+<style>
+  :root { --gold: #ffd43b; --ink: #11131a; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #11131a;
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+    -webkit-user-select: none; user-select: none;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  #over {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 40%, rgba(20, 26, 40, .55), rgba(8, 10, 16, .88));
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  }
+  #over.show { display: flex; }
+  .card {
+    width: min(86vw, 370px); padding: 30px 28px 32px; border-radius: 24px; text-align: center; color: #f8fafc;
+    background: linear-gradient(165deg, rgba(35, 42, 58, .85), rgba(18, 22, 32, .92));
+    border: 1px solid rgba(255, 255, 255, .18);
+    box-shadow: 0 28px 70px rgba(0, 0, 0, .65), inset 0 1px 0 rgba(255, 255, 255, .25);
+    animation: pop .45s cubic-bezier(.2, 1.4, .4, 1) both;
+  }
+  @keyframes pop { from { transform: scale(.75) translateY(28px); opacity: 0; } to { transform: none; opacity: 1; } }
+  .card h2 {
+    margin: 0 0 20px; font-size: 2rem; font-weight: 800; letter-spacing: .06em; text-transform: uppercase;
+    background: linear-gradient(180deg, #ffffff, #cbd5e1); -webkit-background-clip: text; background-clip: text; color: transparent;
+    filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .5));
+  }
+  .stats { display: flex; gap: 14px; }
+  .stat {
+    flex: 1; padding: 14px 8px; border-radius: 16px;
+    background: rgba(10, 12, 18, .55); border: 1px solid rgba(255, 255, 255, .08);
+    box-shadow: inset 0 2px 6px rgba(0, 0, 0, .35);
+  }
+  .stat span { display: block; font-size: .72rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: #94a3b8; }
+  .stat b { display: block; margin-top: 6px; font-size: 1.75rem; font-variant-numeric: tabular-nums; }
+  .stat.coin b { color: var(--gold); text-shadow: 0 0 12px rgba(255, 212, 59, .35); }
+  .card button {
+    margin-top: 24px; width: 100%; padding: 15px 0; font: 800 1.1rem inherit; letter-spacing: .08em;
+    text-transform: uppercase; color: #fff; border: 0; border-radius: 14px; cursor: pointer;
+    background: linear-gradient(180deg, #22c55e, #15803d);
+    box-shadow: 0 5px 0 #0f5132, 0 14px 24px rgba(0, 0, 0, .4), inset 0 1px 0 rgba(255, 255, 255, .35);
+    transition: transform .08s, box-shadow .08s, filter .15s;
+  }
+  .card button:hover { filter: brightness(1.08); }
+  .card button:active { transform: translateY(4px); box-shadow: 0 1px 0 #0f5132, 0 4px 10px rgba(0, 0, 0, .4); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="over">
+  <div class="card">
+    <h2>Game Over</h2>
+    <div class="stats">
+      <div class="stat"><span>Distance</span><b id="fs">0</b></div>
+      <div class="stat coin"><span>Coins</span><b id="fc">0</b></div>
+    </div>
+    <button id="again">Run Again</button>
+  </div>
+</div>
+
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const over = document.getElementById('over');
+let W, H, lw, U, hz, gy;               // screen size, lane width, unit, horizon y, ground y (player)
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  lw = Math.min(W * 0.3, H * 0.28);    // lane width at the player's depth
+  U = lw * 0.42;                       // 1 world "unit" of height in pixels
+  hz = H * 0.3; gy = H * 0.82;
+}
+addEventListener('resize', resize); resize();
+
+// ---- perspective helpers: d = distance ahead of player (0 = player) ----
+const P = d => 1 / (1 + Math.max(d, -0.9) * 0.1);   // scale 1 at player, ->0 at horizon
+const Y = p => hz + (gy - hz) * p;
+const X = (lane, p) => W / 2 + (lane - 1) * lw * p;
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+// ---- state (UNCHANGED LOGIC) ----
+const COLORS = ['#c0392b', '#2980b9', '#8e44ad', '#d35400', '#16a085'];
+let objs, dist, coins, speed, tl, pl, jy, vy, nextSpawn, dead, t, last;
+
+function init() {
+  objs = []; dist = 0; coins = 0; speed = 14; tl = 1; pl = 1; jy = 0; vy = 0;
+  nextSpawn = 20; dead = false; t = 0;
+  over.classList.remove('show');
+}
+
+// ---- input (UNCHANGED LOGIC) ----
+const left = () => { if (!dead) tl = Math.max(0, tl - 1); };
+const right = () => { if (!dead) tl = Math.min(2, tl + 1); };
+const jump = () => { if (!dead && jy === 0) vy = 9; };
+
+addEventListener('keydown', e => {
+  if (dead) { if (e.code === 'Enter' || e.code === 'Space') { e.preventDefault(); init(); } return; }
+  if (e.code === 'ArrowLeft' || e.code === 'KeyA') left();
+  else if (e.code === 'ArrowRight' || e.code === 'KeyD') right();
+  else if (e.code === 'ArrowUp' || e.code === 'Space' || e.code === 'KeyW') { e.preventDefault(); jump(); }
+});
+
+let sx = 0, sy = 0, swiped = false;
+cv.addEventListener('touchstart', e => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; swiped = false; }, { passive: true });
+cv.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (swiped) return;
+  const dx = e.touches[0].clientX - sx, dy = e.touches[0].clientY - sy;
+  if (Math.abs(dx) > 30 && Math.abs(dx) > Math.abs(dy)) { dx < 0 ? left() : right(); swiped = true; }
+  else if (dy < -30) { jump(); swiped = true; }
+}, { passive: false });
+document.getElementById('again').addEventListener('click', e => { e.target.blur(); init(); });
+
+// ---- spawning (UNCHANGED LOGIC) ----
+function spawnRow() {
+  const D = 90, used = [];
+  const n = Math.random() < 0.55 ? 1 : 2;
+  let maxLen = 1;
+  const lanes = [0, 1, 2].sort(() => Math.random() - .5).slice(0, n);
+  for (const lane of lanes) {
+    used.push(lane);
+    if (Math.random() < 0.6) {
+      const len = rnd(5, 9); maxLen = Math.max(maxLen, len);
+      objs.push({ k: 'train', lane, d: D, len, h: 2.4, color: COLORS[Math.random() * COLORS.length | 0] });
+    } else objs.push({ k: 'barrier', lane, d: D, len: .5, h: .7 });
+  }
+  const free = [0, 1, 2].filter(l => !used.includes(l));
+  if (free.length && Math.random() < 0.85) {
+    const lane = free[Math.random() * free.length | 0];
+    for (let i = 0; i < 5; i++) objs.push({ k: 'coin', lane, d: D + i * 1.6, len: 0 });
+  }
+  nextSpawn = maxLen + 6 + speed * 0.35 + rnd(0, 4);
+}
+
+// ---- update (UNCHANGED LOGIC) ----
+function update(dt) {
+  t += dt;
+  speed = Math.min(34, 14 + dist * 0.008);
+  const step = speed * dt;
+  dist += step;
+  pl += (tl - pl) * Math.min(1, dt * 14);
+
+  if (jy > 0 || vy > 0) { jy += vy * dt; vy -= 28 * dt; if (jy <= 0) { jy = 0; vy = 0; } }
+
+  nextSpawn -= step;
+  if (nextSpawn <= 0) spawnRow();
+
+  for (const o of objs) o.d -= step;
+  objs = objs.filter(o => !o.gone && o.d + o.len > -2);
+
+  for (const o of objs) {
+    if (Math.abs(pl - o.lane) > (o.k === 'coin' ? 0.6 : 0.55)) continue;
+    if (o.k === 'coin') {
+      if (Math.abs(o.d) < 0.7 && jy < 1.2) { o.gone = true; coins++; }
+    } else if (o.d < 0.45 && o.d + o.len > -0.45 && jy < o.h - 0.05) {
+      dead = true;
+      document.getElementById('fs').textContent = Math.floor(dist) + ' m';
+      document.getElementById('fc').textContent = coins;
+      over.classList.add('show');
+    }
+  }
+}
+
+// ---- realistic visual helpers ----
+function poly(pts, color, shade) {
+  ctx.beginPath(); ctx.moveTo(pts[0], pts[1]);
+  for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+  ctx.closePath(); ctx.fillStyle = color; ctx.fill();
+  if (shade) { ctx.fillStyle = shade; ctx.fill(); }
+}
+
+const mix = (hex, a) => {
+  const n = parseInt(hex.slice(1), 16), t = a < 0 ? 0 : 255, k = Math.abs(a);
+  const f = v => Math.round(v + (t - v) * k);
+  return `rgb(${f(n >> 16)},${f(n >> 8 & 255)},${f(n & 255)})`;
+};
+
+// Pre-generated procedural textures & skyline details
+// const bld = [0, 1].map(l => Array.from({ length: l ? 18 : 26 }, (_, i, a) => ({
+//   x: i / a.length + rnd(-.012, .012),
+//   w: rnd(.045, .085) * (l ? 1.35 : 1),
+//   h: (rnd(.06, .18) + .02) * (l ? 1.45 : 1),
+//   spire: (i * 7 + l) % 4 === 0,
+//   ac: (i * 11 + l) % 3 === 0
+// })));
+
+const bld = [0, 1].map(l => {
+  const count = l ? 18 : 26;
+
+  return Array.from({ length: count }, (_, i) => ({
+    x: i / count + rnd(-.012, .012),
+    w: rnd(.045, .085) * (l ? 1.35 : 1),
+    h: (rnd(.06, .18) + .02) * (l ? 1.45 : 1),
+    spire: (i * 7 + l) % 4 === 0,
+    ac: (i * 11 + l) % 3 === 0
+  }));
+});
+
+const clouds = Array.from({ length: 7 }, (_, i) => ({
+  x: (i / 7) + rnd(-.05, .05), y: rnd(.12, .52), w: rnd(.14, .28), h: rnd(.025, .055), spd: rnd(.003, .008)
+}));
+
+const gravel = Array.from({ length: 140 }, (_, i) => ({
+  lane: rnd(-.52, 2.52), off: (i * 19.7) % 100, sz: rnd(.012, .026), tone: i % 3
+}));
+
+const strip = (a, b, pb, c) => poly([W / 2, hz, X(b, pb), H, X(a, pb), H], c);
+
+function drawSkyAndCity() {
+  // Golden-hour atmospheric sky gradient
+  let g = ctx.createLinearGradient(0, 0, 0, hz);
+  g.addColorStop(0, '#1e3c72');
+  g.addColorStop(0.45, '#5c769e');
+  g.addColorStop(0.78, '#d98a6c');
+  g.addColorStop(1, '#f6c88f');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, hz + 2);
+
+  // Soft realistic sun & atmospheric scattering
+  const sunX = W * .74, sunY = hz - H * .055, sr = Math.min(W, H) * .085;
+  g = ctx.createRadialGradient(sunX, sunY, sr * .1, sunX, sunY, sr * 4.2);
+  g.addColorStop(0, 'rgba(255, 252, 230, 1)');
+  g.addColorStop(0.16, 'rgba(255, 230, 175, .75)');
+  g.addColorStop(0.45, 'rgba(245, 175, 120, .25)');
+  g.addColorStop(1, 'rgba(245, 175, 120, 0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, hz + 2);
+
+  // Drifting high-altitude clouds lit from below
+  for (const cl of clouds) {
+    const cx = ((cl.x + t * cl.spd) % 1.3 - 0.15) * W;
+    const cy = hz * cl.y, cw = W * cl.w, ch = hz * cl.h;
+    const cg = ctx.createLinearGradient(0, cy - ch, 0, cy + ch);
+    cg.addColorStop(0, 'rgba(255, 245, 235, .42)');
+    cg.addColorStop(1, 'rgba(240, 165, 125, .18)');
+    ctx.fillStyle = cg;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, cw * .5, ch, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx - cw * .28, cy + ch * .2, cw * .32, ch * .7, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx + cw * .26, cy + ch * .15, cw * .35, ch * .75, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Distant mountain / smog ridge silhouette
+  ctx.fillStyle = 'rgba(115, 95, 115, .38)';
+  ctx.beginPath(); ctx.moveTo(0, hz);
+  for (let x = 0; x <= W; x += W / 16) {
+    const mh = Math.sin(x * .004 + 1) * H * .025 + Math.cos(x * .009) * H * .015 + H * .03;
+    ctx.lineTo(x, hz - mh);
+  }
+  ctx.lineTo(W, hz); ctx.closePath(); ctx.fill();
+
+  // Two-layer urban skyline with rooftop structures and reflective glass windows
+  bld.forEach((layer, l) => {
+    layer.forEach((b, i) => {
+      const bx = b.x * W, bw = b.w * W, bh = b.h * H;
+      const bg = ctx.createLinearGradient(bx, hz - bh, bx + bw, hz);
+      if (l === 0) {
+        bg.addColorStop(0, '#7c6d8a'); bg.addColorStop(1, '#584e68');
+      } else {
+        bg.addColorStop(0, '#443c57'); bg.addColorStop(1, '#262236');
+      }
+      ctx.fillStyle = bg;
+      ctx.fillRect(bx, hz - bh, bw, bh + 1);
+
+      // Sunlit right edge highlight
+      ctx.fillStyle = l ? 'rgba(255, 200, 145, .16)' : 'rgba(255, 215, 175, .12)';
+      ctx.fillRect(bx + bw - Math.max(2, bw * .08), hz - bh, Math.max(2, bw * .08), bh);
+
+      // Rooftop antenna / HVAC unit
+      if (b.spire) {
+        ctx.strokeStyle = l ? '#383147' : '#6c5f7a';
+        ctx.lineWidth = l ? 1.5 : 1;
+        ctx.beginPath(); ctx.moveTo(bx + bw * .5, hz - bh); ctx.lineTo(bx + bw * .5, hz - bh - H * .035); ctx.stroke();
+        if (l && Math.sin(t * 4 + i) > 0) {
+          ctx.fillStyle = '#ff4d4d'; ctx.beginPath(); ctx.arc(bx + bw * .5, hz - bh - H * .035, 1.8, 0, 7); ctx.fill();
+        }
+      } else if (b.ac && l) {
+        ctx.fillStyle = '#2c273b';
+        ctx.fillRect(bx + bw * .2, hz - bh - H * .012, bw * .35, H * .012);
+      }
+
+      if (!l) return;
+      const cw = W * .012, rh = H * .02;
+      for (let r = 0; r < bh / rh - 1; r++) {
+        for (let c = 0; c < bw / cw - 1; c++) {
+          const hash = (i * 7 + r * 13 + c * 5) % 9;
+          if (hash < 3) {
+            ctx.fillStyle = hash === 0 ? 'rgba(255, 224, 145, .82)' : 'rgba(180, 215, 245, .32)';
+            ctx.fillRect(bx + (c + .3) * cw, hz - bh + (r + .45) * rh, cw * .45, rh * .48);
+          }
+        }
+      }
+    });
+  });
+}
+
+function drawCatenary(d) {
+  const p = P(d);
+  const xl = X(-.85, p), xr = X(2.85, p), y = Y(p);
+  const h = 3.55 * U * p;
+  ctx.globalAlpha = d > 72 ? Math.max(0, (90 - d) / 18) : 1;
+
+  // Steel gantry pillars on both sides
+  const pw = Math.max(1.5, lw * .045 * p);
+  ctx.fillStyle = '#2d323e';
+  ctx.fillRect(xl - pw / 2, y - h, pw, h);
+  ctx.fillRect(xr - pw / 2, y - h, pw, h);
+
+  // Lattice cross-beam overhead
+  ctx.strokeStyle = '#383f4d';
+  ctx.lineWidth = Math.max(1, lw * .025 * p);
+  ctx.beginPath();
+  ctx.moveTo(xl, y - h * .96); ctx.lineTo(xr, y - h * .96);
+  ctx.moveTo(xl, y - h * .89); ctx.lineTo(xr, y - h * .89);
+  ctx.stroke();
+
+  // Warm industrial sodium streetlamps mounted on gantry sides
+  for (const [px, dir] of [[xl, 1], [xr, -1]]) {
+    const lx = px + dir * lw * .26 * p, ly = y - h * .82;
+    ctx.strokeStyle = '#222630';
+    ctx.beginPath(); ctx.moveTo(px, y - h * .85); ctx.lineTo(lx, ly); ctx.stroke();
+    const lr = U * .48 * p;
+    const lg = ctx.createRadialGradient(lx, ly, 0, lx, ly, lr);
+    lg.addColorStop(0, 'rgba(255, 238, 175, .92)');
+    lg.addColorStop(0.35, 'rgba(255, 210, 125, .35)');
+    lg.addColorStop(1, 'rgba(255, 200, 110, 0)');
+    ctx.fillStyle = lg;
+    ctx.fillRect(lx - lr, ly - lr, lr * 2, lr * 2);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawWorld() {
+  drawSkyAndCity();
+
+  // Realistic grassy embankment terrain
+  let g = ctx.createLinearGradient(0, hz, 0, H);
+  g.addColorStop(0, '#5a6e48');
+  g.addColorStop(0.35, '#3b4d31');
+  g.addColorStop(1, '#1e2b1a');
+  ctx.fillStyle = g; ctx.fillRect(0, hz, W, H - hz);
+
+  const pb = (H - hz) / (gy - hz);
+
+  // Concrete retaining walls & maintenance walkways
+  strip(-1.05, -.55, pb, '#6c707a');
+  strip(2.55, 3.05, pb, '#6c707a');
+  strip(-.55, -.48, pb, '#454852');
+  strip(2.48, 2.55, pb, '#454852');
+
+  // Crushed granite railway ballast bed
+  g = ctx.createLinearGradient(0, hz, 0, H);
+  g.addColorStop(0, '#6a6562');
+  g.addColorStop(0.35, '#474341');
+  g.addColorStop(1, '#2a2726');
+  strip(-.48, 2.48, pb, g);
+
+  // Subtle ballast gravel texture & depth bands
+  const off2 = dist % 2, idx = Math.floor(dist / 2);
+  for (let k = 45; k >= 0; k--) {
+    if ((idx + k) % 2) continue;
+    const pn = P(k * 2 - off2), pf = P(k * 2 - off2 + 2);
+    poly([X(-.48, pf), Y(pf), X(2.48, pf), Y(pf), X(2.48, pn), Y(pn), X(-.48, pn), Y(pn)], 'rgba(0,0,0,.07)');
+  }
+
+  // Scrolling ballast stones for tangible ground speed perception
+  for (const st of gravel) {
+    const d = ((st.off - dist) % 90 + 90) % 90 - 0.8;
+    if (d > 55) continue;
+    const p = P(d);
+    const sx = X(st.lane, p), sy = Y(p), sw = lw * st.sz * p;
+    ctx.fillStyle = st.tone === 0 ? 'rgba(255,255,255,.08)' : (st.tone === 1 ? 'rgba(0,0,0,.22)' : 'rgba(160,150,140,.1)');
+    ctx.fillRect(sx - sw / 2, sy - sw * .2, sw, sw * .35);
+  }
+
+  // Wooden / concrete railway sleepers (crossties) across all 3 tracks
+  const tieSpacing = 1.35;
+  const tieOff = dist % tieSpacing;
+  for (let k = 65; k >= -1; k--) {
+    const d = k * tieSpacing - tieOff;
+    if (d < -0.85) continue;
+    const p0 = P(d), p1 = P(d + 0.42);
+    const y0 = Y(p0), y1 = Y(p1);
+    for (const lane of [0, 1, 2]) {
+      const hw = lw * 0.36;
+      poly([
+        X(lane, p1) - hw * p1, y1,
+        X(lane, p1) + hw * p1, y1,
+        X(lane, p0) + hw * p0, y0,
+        X(lane, p0) - hw * p0, y0
+      ], '#332924', 'rgba(0,0,0,.25)');
+      // Tie highlight edge
+      ctx.strokeStyle = 'rgba(255,235,215,.08)';
+      ctx.lineWidth = Math.max(1, p0 * 1.5);
+      ctx.beginPath();
+      ctx.moveTo(X(lane, p0) - hw * p0, y0);
+      ctx.lineTo(X(lane, p0) + hw * p0, y0);
+      ctx.stroke();
+    }
+  }
+
+  // Twin steel rails per lane with specular top reflections
+  for (const lane of [0, 1, 2]) {
+    for (const railOff of [-0.23, 0.23]) {
+      const rxBot = X(lane + railOff, pb);
+      // Rail web shadow
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = Math.max(1.5, lw * 0.032);
+      ctx.beginPath(); ctx.moveTo(W / 2, hz); ctx.lineTo(rxBot, H); ctx.stroke();
+
+      // Polished steel railhead reflection
+      ctx.strokeStyle = '#b8c4d4';
+      ctx.lineWidth = Math.max(1, lw * 0.014);
+      ctx.beginPath(); ctx.moveTo(W / 2, hz); ctx.lineTo(rxBot, H); ctx.stroke();
+    }
+  }
+
+  // Subtle lane divider ballast walkways
+  ctx.strokeStyle = 'rgba(255,255,255,.12)';
+  ctx.lineWidth = 1;
+  for (const b of [0.5, 1.5]) {
+    ctx.beginPath(); ctx.moveTo(W / 2, hz); ctx.lineTo(X(b, pb), H); ctx.stroke();
+  }
+
+  // Warm atmospheric horizon fog blend
+  g = ctx.createLinearGradient(0, hz, 0, hz + H * .18);
+  g.addColorStop(0, 'rgba(246, 200, 143, .75)');
+  g.addColorStop(0.5, 'rgba(246, 200, 143, .22)');
+  g.addColorStop(1, 'rgba(246, 200, 143, 0)');
+  ctx.fillStyle = g; ctx.fillRect(0, hz, W, H * .18);
+
+  // Overhead catenary gantries & wires
+  const gantryStep = 14;
+  const go = dist % gantryStep;
+  for (let k = 6; k >= -1; k--) {
+    const d = k * gantryStep - go;
+    if (d > -0.8) drawCatenary(d);
+  }
+}
+
+function drawTrain(o) {
+  const dn = Math.max(o.d, -.9), df = Math.max(o.d + o.len, dn + .01);
+  const pn = P(dn), pf = P(df), yn = Y(pn), yf = Y(pf);
+  const Hn = o.h * U * pn, Hf = o.h * U * pf, hw = lw * .41, L = o.lane, c = o.color;
+  const n0 = X(L, pn) - hw * pn, n1 = X(L, pn) + hw * pn, f0 = X(L, pf) - hw * pf, f1 = X(L, pf) + hw * pf;
+
+  // Ambient occlusion & directional ground shadow
+  const shn = lw * .24 * pn, shf = lw * .24 * pf;
+  poly([n0 - lw * .04 * pn, yn, n1 + shn, yn, f1 + shf, yf, f0 - lw * .04 * pf, yf], 'rgba(0,0,0,.36)');
+
+  // Undercarriage bogies / wheel shadow recess
+  const bodyLiftN = Hn * .11, bodyLiftF = Hf * .11;
+  poly([n0 + (n1 - n0) * .08, yn, n1 - (n1 - n0) * .08, yn, n1 - (n1 - n0) * .08, yn - bodyLiftN, n0 + (n1 - n0) * .08, yn - bodyLiftN], '#16181f');
+
+  // Corrugated metallic roof with HVAC pods
+  poly([f0, yf - Hf, f1, yf - Hf, n1, yn - Hn, n0, yn - Hn], mix(c, .32));
+  poly([
+    f0 + (f1 - f0) * .18, yf - Hf,
+    f1 - (f1 - f0) * .18, yf - Hf,
+    n1 - (n1 - n0) * .18, yn - Hn,
+    n0 + (n1 - n0) * .18, yn - Hn
+  ], 'rgba(255,255,255,.16)');
+  // Roof centerline rib
+  poly([
+    (f0 + f1) / 2 - 1, yf - Hf,
+    (f0 + f1) / 2 + 1, yf - Hf,
+    (n0 + n1) / 2 + 2.5 * pn, yn - Hn,
+    (n0 + n1) / 2 - 2.5 * pn, yn - Hn
+  ], 'rgba(0,0,0,.18)');
+
+  // Side fuselage (when train is in left or right lane)
+  if (L !== 1) {
+    const sd = L < 1 ? 1 : -1, ex = p => X(L, p) + sd * hw * p;
+    poly([ex(pn), yn - bodyLiftN, ex(pf), yf - bodyLiftF, ex(pf), yf - Hf, ex(pn), yn - Hn], mix(c, -.32));
+    // Metallic lower skirt
+    poly([ex(pn), yn - bodyLiftN, ex(pf), yf - bodyLiftF, ex(pf), yf - Hf * .32, ex(pn), yn - Hn * .32], '#2c313d');
+    // Gold/white livery stripe
+    poly([ex(pn), yn - Hn * .32, ex(pf), yf - Hf * .32, ex(pf), yf - Hf * .39, ex(pn), yn - Hn * .39], '#f1c40f');
+
+    // Passenger windows & sliding doors along the side
+    const n = Math.max(2, Math.floor(o.len / 1.35));
+    for (let i = 0; i < n; i++) {
+      const pa = P(dn + (df - dn) * (i + .14) / n), pc = P(dn + (df - dn) * (i + .86) / n);
+      const isDoor = i % 3 === 1;
+      const bot = isDoor ? .14 : .48;
+      poly([
+        ex(pa), Y(pa) - o.h * U * pa * bot,
+        ex(pc), Y(pc) - o.h * U * pc * bot,
+        ex(pc), Y(pc) - o.h * U * pc * .85,
+        ex(pa), Y(pa) - o.h * U * pa * .85
+      ], isDoor ? '#1c2430' : '#182638');
+      // Window glass sky reflection
+      poly([
+        ex(pa), Y(pa) - o.h * U * pa * .72,
+        ex(pc), Y(pc) - o.h * U * pc * .72,
+        ex(pc), Y(pc) - o.h * U * pc * .85,
+        ex(pa), Y(pa) - o.h * U * pa * .85
+      ], 'rgba(165, 205, 240, .25)');
+    }
+  }
+
+  // Front locomotive nose with curved metallic shading
+  const w = n1 - n0;
+  let g = ctx.createLinearGradient(n0, 0, n1, 0);
+  g.addColorStop(0, mix(c, .15));
+  g.addColorStop(0.25, mix(c, .28));
+  g.addColorStop(0.65, c);
+  g.addColorStop(1, mix(c, -.32));
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.roundRect(n0, yn - Hn, w, Hn - bodyLiftN, [w * .12, w * .12, w * .04, w * .04]);
+  ctx.fill();
+
+  // Roofline cap & bevel
+  ctx.fillStyle = mix(c, .4);
+  ctx.fillRect(n0 + w * .06, yn - Hn, w * .88, Hn * .05);
+
+  // LED destination route display
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(n0 + w * .26, yn - Hn * .94, w * .48, Hn * .065);
+  ctx.fillStyle = '#ff9f1c';
+  ctx.fillRect(n0 + w * .29, yn - Hn * .925, w * .42, Hn * .035);
+
+  // Tinted multi-pane windshield with diagonal specular reflection
+  g = ctx.createLinearGradient(0, yn - Hn * .85, 0, yn - Hn * .48);
+  g.addColorStop(0, '#2c4766');
+  g.addColorStop(0.5, '#132236');
+  g.addColorStop(1, '#09111c');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.roundRect(n0 + w * .09, yn - Hn * .85, w * .82, Hn * .36, w * .05);
+  ctx.fill();
+  ctx.strokeStyle = '#1b202b'; ctx.lineWidth = Math.max(1.5, w * .025); ctx.stroke();
+
+  // Center windshield mullion & wiper blades
+  ctx.fillStyle = '#181c24';
+  ctx.fillRect(n0 + w * .485, yn - Hn * .85, w * .03, Hn * .36);
+  ctx.strokeStyle = '#0f131a'; ctx.lineWidth = Math.max(1, w * .015);
+  ctx.beginPath();
+  ctx.moveTo(n0 + w * .25, yn - Hn * .5); ctx.lineTo(n0 + w * .38, yn - Hn * .64);
+  ctx.moveTo(n0 + w * .75, yn - Hn * .5); ctx.lineTo(n0 + w * .62, yn - Hn * .64);
+  ctx.stroke();
+
+  // Glass reflection glare
+  poly([
+    n0 + w * .15, yn - Hn * .84,
+    n0 + w * .36, yn - Hn * .84,
+    n0 + w * .24, yn - Hn * .50,
+    n0 + w * .11, yn - Hn * .50
+  ], 'rgba(255, 255, 255, .18)');
+
+  // Front livery band & stainless steel grille
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(n0 + w * .04, yn - Hn * .43, w * .92, Hn * .045);
+  ctx.fillStyle = '#f1c40f';
+  ctx.fillRect(n0 + w * .04, yn - Hn * .385, w * .92, Hn * .025);
+
+  ctx.fillStyle = '#1e222b';
+  ctx.fillRect(n0 + w * .32, yn - Hn * .33, w * .36, Hn * .14);
+  ctx.strokeStyle = '#475569'; ctx.lineWidth = Math.max(1, Hn * .012);
+  for (let r = 1; r <= 3; r++) {
+    const gyLine = yn - Hn * .33 + (Hn * .14 * r / 4);
+    ctx.beginPath(); ctx.moveTo(n0 + w * .34, gyLine); ctx.lineTo(n0 + w * .66, gyLine); ctx.stroke();
+  }
+
+  // Heavy-duty steel bumper & coupler
+  ctx.fillStyle = '#222630';
+  ctx.fillRect(n0 - w * .02, yn - Hn * .18, w * 1.04, Hn * .09);
+  ctx.fillStyle = '#111318';
+  ctx.fillRect(n0 + w * .42, yn - Hn * .16, w * .16, Hn * .11);
+
+  // Dual high-intensity LED headlights with volumetric beam glow
+  for (const hx of [n0 + w * .18, n1 - w * .18]) {
+    const hy = yn - Hn * .26, r = Math.max(2.5, Hn * .14);
+    // Housing
+    ctx.fillStyle = '#181c24';
+    ctx.beginPath(); ctx.arc(hx, hy, r * .45, 0, 7); ctx.fill();
+    // Volumetric halo
+    g = ctx.createRadialGradient(hx, hy, 0, hx, hy, r * 1.3);
+    g.addColorStop(0, '#ffffff');
+    g.addColorStop(0.25, 'rgba(255, 248, 200, .9)');
+    g.addColorStop(0.6, 'rgba(255, 230, 150, .28)');
+    g.addColorStop(1, 'rgba(255, 220, 130, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(hx - r * 1.3, hy - r * 1.3, r * 2.6, r * 2.6);
+  }
+}
+
+function drawBarrier(o) {
+  const p = P(o.d), w = lw * .76 * p, h = o.h * U * p, x = X(o.lane, p) - w / 2, y = Y(p);
+
+  // Ground contact shadow
+  ctx.fillStyle = 'rgba(0,0,0,.38)';
+  ctx.beginPath(); ctx.ellipse(x + w * .54, y, w * .58, h * .14, 0, 0, 7); ctx.fill();
+
+  // Heavy rubber base feet
+  ctx.fillStyle = '#1c1e24';
+  ctx.fillRect(x + w * .05, y - h * .1, w * .2, h * .1);
+  ctx.fillRect(x + w * .75, y - h * .1, w * .2, h * .1);
+
+  // Galvanized steel legs
+  const legG = ctx.createLinearGradient(x, 0, x + w, 0);
+  legG.addColorStop(0, '#64748b'); legG.addColorStop(0.5, '#94a3b8'); legG.addColorStop(1, '#475569');
+  ctx.fillStyle = legG;
+  ctx.fillRect(x + w * .11, y - h * .95, w * .07, h * .88);
+  ctx.fillRect(x + w * .82, y - h * .95, w * .07, h * .88);
+
+  // Crossbar board with retroreflective red/white hazard stripes
+  const boardY = y - h * .96, boardH = h * .46;
+  ctx.fillStyle = '#f1f5f9';
+  ctx.fillRect(x, boardY, w, boardH);
+
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x, boardY, w, boardH); ctx.clip();
+  ctx.fillStyle = '#dc2626';
+  for (let i = -1; i < 7; i += 2) {
+    poly([
+      x + w * i / 6, boardY + boardH,
+      x + w * (i + 1) / 6, boardY + boardH,
+      x + w * (i + 1.65) / 6, boardY,
+      x + w * (i + .65) / 6, boardY
+    ]);
+  }
+  // Top highlight & bottom bevel on board
+  ctx.fillStyle = 'rgba(255,255,255,.3)';
+  ctx.fillRect(x, boardY, w, boardH * .14);
+  ctx.fillStyle = 'rgba(0,0,0,.22)';
+  ctx.fillRect(x, boardY + boardH * .84, w, boardH * .16);
+  ctx.restore();
+
+  ctx.strokeStyle = '#334155'; ctx.lineWidth = Math.max(1, p * 1.5);
+  ctx.strokeRect(x, boardY, w, boardH);
+
+  // Flashing amber construction beacon with glow
+  const on = Math.sin(t * 11) > 0, lr = Math.max(2.2, h * .15);
+  const bx = x + w / 2, by = boardY - lr * .9;
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(bx - lr * .7, boardY - lr * .4, lr * 1.4, lr * .4);
+  ctx.fillStyle = on ? '#fbbf24' : '#78350f';
+  ctx.beginPath(); ctx.arc(bx, by, lr, 0, 7); ctx.fill();
+  if (on) {
+    const bg = ctx.createRadialGradient(bx, by, 0, bx, by, lr * 2.8);
+    bg.addColorStop(0, 'rgba(253, 224, 71, .85)');
+    bg.addColorStop(1, 'rgba(251, 191, 36, 0)');
+    ctx.fillStyle = bg;
+    ctx.fillRect(bx - lr * 2.8, by - lr * 2.8, lr * 5.6, lr * 5.6);
+  }
+}
+
+function drawCoin(o) {
+  const p = P(o.d), r = U * .24 * p, cx = X(o.lane, p), cy = Y(p) - .62 * U * p;
+  const phase = t * 5 + o.d;
+  const sq = Math.max(.14, Math.abs(Math.cos(phase)));
+
+  // Ground shadow
+  ctx.fillStyle = 'rgba(0,0,0,.28)';
+  ctx.beginPath(); ctx.ellipse(cx, Y(p), r * .85, r * .24, 0, 0, 7); ctx.fill();
+
+  // Coin 3D edge thickness
+  const thick = r * .24 * (1 - sq * .7);
+  ctx.fillStyle = '#92400e';
+  ctx.beginPath(); ctx.ellipse(cx + (Math.sin(phase) > 0 ? thick : -thick), cy, r * sq, r, 0, 0, 7); ctx.fill();
+
+  // Metallic gold face gradient
+  const g = ctx.createRadialGradient(cx - r * .3 * sq, cy - r * .35, r * .08, cx, cy, r);
+  g.addColorStop(0, '#fef9c3');
+  g.addColorStop(0.45, '#facc15');
+  g.addColorStop(0.85, '#ca8a04');
+  g.addColorStop(1, '#854d0e');
+  ctx.beginPath(); ctx.ellipse(cx, cy, r * sq, r, 0, 0, 7);
+  ctx.fillStyle = g; ctx.fill();
+
+  ctx.lineWidth = Math.max(1, r * .15);
+  ctx.strokeStyle = '#a16207'; ctx.stroke();
+
+  // Inner stamped ring & vertical bar
+  ctx.beginPath(); ctx.ellipse(cx, cy, r * sq * .68, r * .68, 0, 0, 7);
+  ctx.strokeStyle = 'rgba(133, 77, 14, .65)'; ctx.stroke();
+  ctx.fillStyle = 'rgba(254, 240, 138, .6)';
+  ctx.fillRect(cx - r * sq * .12, cy - r * .36, r * sq * .24, r * .72);
+}
+
+function limb(x0, y0, x1, y1, w, c) {
+  ctx.strokeStyle = c; ctx.lineWidth = w; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+}
+
+function drawPlayer() {
+  const x = X(pl, 1), y = gy - jy * U, s = U, air = jy > 0, ph = t * 15;
+
+  // Dynamic contact shadow
+  ctx.fillStyle = 'rgba(0,0,0,.42)';
+  ctx.beginPath();
+  ctx.ellipse(x, gy, s * .34 / (1 + jy * .45), s * .09 / (1 + jy * .45), 0, 0, 7);
+  ctx.fill();
+
+  const hipY = y - s * .38;
+  // Articulated legs & sneakers with soles
+  for (const sd of [-1, 1]) {
+    const fx = air ? x + sd * s * .13 : x + sd * s * .095 + Math.sin(ph) * sd * s * .22;
+    const fy = air ? y - (sd > 0 ? s * .2 : s * .04) : y - Math.max(0, Math.cos(ph) * sd) * s * .15;
+    // Denim pants
+    limb(x + sd * s * .09, hipY, fx, fy - s * .03, s * .135, '#1e293b');
+    limb(x + sd * s * .09 - s * .02, hipY, fx - s * .02, fy - s * .03, s * .04, '#334155');
+    // Sneaker upper + rubber sole
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath(); ctx.ellipse(fx, fy - s * .01, s * .095, s * .05, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath(); ctx.ellipse(fx, fy - s * .02, s * .06, s * .025, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(fx - s * .09, fy + s * .02, s * .18, s * .022);
+  }
+
+  // Jacket / Hoodie with realistic folds & shading
+  let g = ctx.createLinearGradient(x - s * .22, 0, x + s * .22, 0);
+  g.addColorStop(0, '#fb923c');
+  g.addColorStop(0.45, '#ea580c');
+  g.addColorStop(1, '#9a3412');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.roundRect(x - s * .215, y - s * .84, s * .43, s * .48, s * .11); ctx.fill();
+
+  // Hood collar fold
+  ctx.fillStyle = '#c2410c';
+  ctx.beginPath(); ctx.ellipse(x, y - s * .83, s * .17, s * .06, 0, 0, 7); ctx.fill();
+
+  // Tactical urban backpack with straps & buckle
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath(); ctx.roundRect(x - s * .145, y - s * .79, s * .29, s * .32, s * .065); ctx.fill();
+  ctx.fillStyle = '#334155';
+  ctx.beginPath(); ctx.roundRect(x - s * .12, y - s * .62, s * .24, s * .13, s * .04); ctx.fill();
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillRect(x - s * .145, y - s * .66, s * .29, s * .025);
+
+  // Arms & hands
+  for (const sd of [-1, 1]) {
+    const a = air ? -.9 : Math.sin(ph) * -sd * .6;
+    const hx = x + sd * s * .3 + Math.sin(a) * s * .1;
+    const hy = y - s * .5 + Math.cos(a) * s * .06 - (air ? s * .22 : 0);
+    limb(x + sd * s * .22, y - s * .76, hx, hy, s * .1, sd < 0 ? '#ea580c' : '#c2410c');
+    ctx.fillStyle = '#f1c27d';
+    ctx.beginPath(); ctx.arc(hx, hy, s * .045, 0, 7); ctx.fill();
+  }
+
+  // Head, hair & baseball cap
+  ctx.fillStyle = '#291d18';
+  ctx.beginPath(); ctx.arc(x, y - s * .98, s * .16, 0, 7); ctx.fill();
+  const capG = ctx.createLinearGradient(x - s * .17, 0, x + s * .17, 0);
+  capG.addColorStop(0, '#ef4444'); capG.addColorStop(1, '#991b1b');
+  ctx.fillStyle = capG;
+  ctx.beginPath(); ctx.arc(x, y - s * .99, s * .172, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#7f1d1d';
+  ctx.fillRect(x - s * .175, y - s * 1.0, s * .35, s * .032);
+}
+
+function pill(x, y, w, h, align) {
+  const rx = align === 'r' ? x - w : x;
+  ctx.fillStyle = 'rgba(15, 20, 32, .68)';
+  ctx.beginPath(); ctx.roundRect(rx, y, w, h, h / 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, .16)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+
+function draw() {
+  drawWorld();
+  const list = objs.slice().sort((a, b) => b.d - a.d);
+  for (const o of list) {
+    ctx.globalAlpha = o.d > 70 ? Math.max(0, (90 - o.d) / 20) : 1;
+    if (o.k === 'train') drawTrain(o);
+    else if (o.k === 'barrier') drawBarrier(o);
+    else drawCoin(o);
+  }
+  ctx.globalAlpha = 1;
+  drawPlayer();
+
+  // Dynamic high-speed wind streaks
+  if (speed > 20 && !dead) {
+    ctx.strokeStyle = `rgba(255, 255, 255, ${(speed - 20) / 130})`;
+    ctx.lineWidth = 1.8;
+    const f = Math.floor(t * 12);
+    for (let i = 0; i < 12; i++) {
+      const a = ((i * 97 + f * 53) % 360) * Math.PI / 180;
+      const r0 = H * (.45 + ((i * 37 + f) % 10) / 40);
+      ctx.beginPath();
+      ctx.moveTo(W / 2 + Math.cos(a) * r0 * 1.4, hz + Math.sin(a) * r0);
+      ctx.lineTo(W / 2 + Math.cos(a) * (r0 + H * .1) * 1.4, hz + Math.sin(a) * (r0 + H * .1));
+      ctx.stroke();
+    }
+  }
+
+  // Cinematic camera lens vignette
+  const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * .38, W / 2, H / 2, Math.max(W, H) * .78);
+  vg.addColorStop(0, 'rgba(10, 12, 20, 0)');
+  vg.addColorStop(1, 'rgba(10, 12, 20, .48)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+  // Sleek glassmorphism HUD
+  const fs = Math.max(15, Math.min(W, H) * .038), ph = fs * 1.9, m = 14;
+  ctx.font = `800 ${fs}px "Segoe UI", system-ui, sans-serif`; ctx.textBaseline = 'middle';
+  const sT = String(Math.floor(dist)) + ' m', cT = String(coins);
+  pill(m, m, ctx.measureText(sT).width + fs * 1.6, ph, 'l');
+  ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'left'; ctx.fillText(sT, m + fs * .8, m + ph / 2 + 1);
+
+  const cw = ctx.measureText(cT).width + fs * 2.4;
+  pill(W - m, m, cw, ph, 'r');
+  ctx.beginPath(); ctx.arc(W - m - cw + fs * 1.0, m + ph / 2, fs * .48, 0, 7);
+  ctx.fillStyle = '#facc15'; ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = '#a16207'; ctx.stroke();
+  ctx.fillStyle = '#fde047'; ctx.textAlign = 'right'; ctx.fillText(cT, W - m - fs * .8, m + ph / 2 + 1);
+
+  if (dist < 80 && !dead) {
+    const msg = 'Arrows / Swipe: Move  •  Up / Space / Swipe Up: Jump';
+    ctx.globalAlpha = Math.min(1, (80 - dist) / 30);
+    ctx.font = `700 ${fs * .68}px "Segoe UI", system-ui, sans-serif`;
+    const mw = ctx.measureText(msg).width + fs * 1.6;
+    ctx.fillStyle = 'rgba(15, 20, 32, .68)';
+    ctx.beginPath(); ctx.roundRect(W / 2 - mw / 2, H * .9 - fs * .8, mw, fs * 1.6, fs * .8); ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 255, 255, .15)'; ctx.stroke();
+    ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'center'; ctx.fillText(msg, W / 2, H * .9);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ---- main loop (UNCHANGED LOGIC) ----
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000 || 0); last = now;
+  if (!dead) update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+init();
+requestAnimationFrame(now => { last = now; loop(now); });
+</script>
+</body>
+</html>
